@@ -1,0 +1,15 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/dashboard_root" android:layout_width="match_parent"
+    android:layout_height="match_parent" android:orientation="vertical"
+    android:padding="12dp" android:background="@drawable/widget_background">
+    <TextView android:id="@+id/dashboard_title" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:text="geoklaxon"
+        android:textColor="#FFEA00" android:textSize="16sp" android:textStyle="bold" />
+    <TextView android:id="@+id/dashboard_body" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" android:layout_marginTop="8dp"
+        android:text="NO ACTIVE ALARMS" android:textColor="#F9F0FF" android:textSize="13sp"
+        android:gravity="top" android:ellipsize="end" android:maxLines="6" />
+    <TextView android:id="@+id/dashboard_hint" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:text="TAP TO OPEN"
+        android:textColor="#0BEBE2" android:textSize="10sp" android:textStyle="bold" />
+</LinearLayout>

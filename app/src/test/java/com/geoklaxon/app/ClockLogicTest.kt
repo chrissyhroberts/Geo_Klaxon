@@ -15,6 +15,10 @@ class ClockLogicTest {
         val a=AlarmPreset(daysMask=1,hour=7,minute=30)
         assertEquals(Instant.parse("2026-11-30T07:30:00Z"),ClockLogic.nextTime(a,Instant.parse("2026-11-23T07:30:00Z"),london))
     }
+    @Test fun armingDuringConfiguredMinuteDoesNotSkipToNextMinute() {
+        val a=AlarmPreset(daysMask=1,hour=7,minute=30)
+        assertEquals(Instant.parse("2026-11-23T07:30:00Z"),ClockLogic.nextTimeWhenArmed(a,Instant.parse("2026-11-23T07:30:45Z"),london))
+    }
     @Test fun DSTGapRollsForward() {
         val a=AlarmPreset(daysMask=64,hour=1,minute=30)
         assertEquals(Instant.parse("2026-03-29T01:30:00Z"),ClockLogic.nextTime(a,Instant.parse("2026-03-28T12:00:00Z"),london))

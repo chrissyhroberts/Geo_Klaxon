@@ -10,7 +10,7 @@ import java.time.ZoneId
 
 class ClockReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val id=intent.data?.lastPathSegment ?: intent.getStringExtra("preset_id") ?: return
+        val id=intent.getStringExtra("preset_id") ?: intent.data?.lastPathSegment ?: return
         val store=AlarmStore(context)
         val preset=store.get(id) ?: return
         if(intent.action==TimedAlarmNotification.TOGGLE) {
@@ -29,9 +29,9 @@ class ClockReceiver : BroadcastReceiver() {
         }
         if(intent.action==TimedAlarmNotification.ADD_MINUTE) {
             if(preset.type==TriggerType.TIMER && preset.enabled) {
-                ClockScheduler.addTimerMinute(context,preset)
-                TimedAlarmNotification.sync(context)
-                WidgetProvider.refreshAll(context)
+                ClockScheduler.addTimerMinute(context,preset)?.let {
+                    AlarmCoordinator.changed(context,it.id)
+                }
             }
             return
         }
@@ -70,32 +70,50 @@ class GeofenceReceiver : BroadcastReceiver() {
         val now=System.currentTimeMillis()
         for (fence in event.triggeringGeofences.orEmpty()) {
             val raw=fence.requestId
-            val id=raw.substringAfter(':',"")
-            val preset=store.get(id) ?: continue
+            val key=raw.substringAfter(':',"")
+            val widgetId=key.removePrefix("widget:").toIntOrNull().takeIf { key.startsWith("widget:") }
+            val id=if(widgetId==null) key else "widget:$widgetId"
+            val preset:AlarmPreset = (if(widgetId==null) store.get(id) else WidgetAlarmStore.get(context,widgetId!!))
+                ?: continue
             if (!preset.enabled || preset.type==TriggerType.TIME || preset.type==TriggerType.TIMER) continue
+            fun isInside()=if(widgetId==null) store.isInside(id) else WidgetAlarmStore.isInside(context,widgetId!!)
+            fun setInside(value:Boolean) { if(widgetId==null) store.setInside(id,value) else WidgetAlarmStore.setInside(context,widgetId!!,value) }
+            fun lastFired()=if(widgetId==null) store.lastFired(id) else WidgetAlarmStore.lastFired(context,widgetId!!)
+            fun fireOneShot() {
+                if(widgetId==null) AlarmDispatch.fire(context,preset)
+                else {
+                    WidgetAlarmStore.setLastFired(context,widgetId!!,now)
+                    WidgetAlarmStore.put(context,widgetId!!,preset.copy(enabled=false))
+                    WidgetAlarmNotification.cancel(context,widgetId!!)
+                    GeofenceRegistrar.requestSync(context)
+                    LocationMonitorService.sync(context)
+                    AlarmPlaybackService.start(context,preset.copy(enabled=true))
+                    WidgetProvider.refreshAll(context)
+                }
+            }
             if(raw.startsWith("out:") && event.geofenceTransition==Geofence.GEOFENCE_TRANSITION_EXIT) {
-                store.setInside(id,false)
+                setInside(false)
             }
             if(raw.startsWith("in:") && event.geofenceTransition==Geofence.GEOFENCE_TRANSITION_ENTER) {
-                val wasInside=store.isInside(id)
-                store.setInside(id,true)
+                val wasInside=isInside()
+                setInside(true)
                 if(preset.direction==GeofenceDirection.ENTER) {
                     if(wasInside) continue
                     val eligible=preset.type==TriggerType.PLACE ||
                         ClockLogic.isWindowOpen(preset,Instant.now(),ZoneId.systemDefault())
-                    if (eligible && (now-store.lastFired(id)>=preset.cooldownMinutes*60_000L)) {
-                        AlarmDispatch.fire(context,preset)
+                    if (eligible && (now-lastFired()>=preset.cooldownMinutes*60_000L)) {
+                        fireOneShot()
                     }
                 }
             }
             if(raw.startsWith("leave:") && event.geofenceTransition==Geofence.GEOFENCE_TRANSITION_EXIT) {
-                val wasInside=store.isInside(id)
-                store.setInside(id,false)
+                val wasInside=isInside()
+                setInside(false)
                 if(preset.direction==GeofenceDirection.EXIT && wasInside) {
                     val eligible=preset.type==TriggerType.PLACE ||
                         ClockLogic.isWindowOpen(preset,Instant.now(),ZoneId.systemDefault())
-                    if (eligible && (now-store.lastFired(id)>=preset.cooldownMinutes*60_000L)) {
-                        AlarmDispatch.fire(context,preset)
+                    if (eligible && (now-lastFired()>=preset.cooldownMinutes*60_000L)) {
+                        fireOneShot()
                     }
                 }
             }
@@ -111,8 +129,15 @@ class SystemEventsReceiver : BroadcastReceiver() {
             AlarmStore(context).list().filter { it.type==TriggerType.PLACE || it.type==TriggerType.BOTH }.forEach {
                 AlarmStore(context).setInside(it.id,false)
             }
+            WidgetProvider.allWidgetIds(context).forEach { widgetId ->
+                val preset=WidgetAlarmStore.get(context,widgetId)
+                if (preset?.type==TriggerType.PLACE || preset?.type==TriggerType.BOTH) {
+                    WidgetAlarmStore.setInside(context,widgetId,false)
+                }
+            }
         }
         ClockScheduler.restore(context)
+        WidgetAlarmScheduler.restore(context)
         GeofenceRegistrar.requestSync(context)
         LocationMonitorService.sync(context)
         TimedAlarmNotification.sync(context)
@@ -126,7 +151,8 @@ object AlarmDispatch {
         if(!fromSnooze) {
             store.setLastFired(preset.id,System.currentTimeMillis())
             if(preset.mode==AlarmMode.ONE_SHOT || preset.type==TriggerType.TIMER) {
-                store.put(preset.copy(enabled=false))
+                // End the runtime instance without changing the saved duration.
+                store.put(preset.copy(enabled=false,timerStartedAt=0L,timerEndAtMillis=0L,timerPaused=false,timerRemainingSeconds=0))
                 // Disarm future scheduling without sending STOP_PRESET: this alarm
                 // is about to start playback, and the stop command can race it.
                 ClockScheduler.cancel(c,preset.id)

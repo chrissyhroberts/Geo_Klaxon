@@ -5,6 +5,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.Geofence
@@ -43,45 +45,61 @@ object GeofenceRegistrar {
         synchronized(guard){dirty=false}
         val store=AlarmStore(c)
         val client=LocationServices.getGeofencingClient(c)
-        val active=store.list().filter { it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH) }
+        val appActive=store.list().filter { it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH) }
+        val widgetIds=WidgetProvider.allWidgetIds(c)
+        val widgetActive=mutableListOf<Pair<Int,AlarmPreset>>()
+        for(widgetId in widgetIds) {
+            val alarm=WidgetAlarmStore.get(c,widgetId)
+            if(alarm!=null && alarm.enabled && !alarm.timerPaused && (alarm.type==TriggerType.PLACE || alarm.type==TriggerType.BOTH)) {
+                widgetActive.add(Pair(widgetId,alarm))
+            }
+        }
+        val activeCount=appActive.size+widgetActive.size
+        val geofenceCount=(appActive+widgetActive.map { it.second }).sumOf { alarm ->
+            // Every target has an inner ENTER and an outer EXIT fence; EXIT
+            // alarms also have their dedicated leave fence.
+            2 + if (alarm.direction==GeofenceDirection.EXIT) 1 else 0
+        }
         if (!hasPermission(c)) {
-            store.setMonitorStatus(if(active.isEmpty()) "No active location alarms" else "NOT REGISTERED: background/precise location missing")
+            store.setMonitorStatus(if(activeCount==0) "No active location alarms" else "NOT REGISTERED: background/precise location missing")
             // Remove previous fences when permission still permits removal.
             client.removeGeofences(pending(c)).addOnCompleteListener { complete(c) }
             return
         }
         client.removeGeofences(pending(c)).addOnCompleteListener {
-            if (active.isEmpty()) { store.setMonitorStatus("No active location alarms");complete(c);return@addOnCompleteListener }
-            if (active.size > 50) { store.setMonitorStatus("ERROR: maximum 50 active location presets");complete(c);return@addOnCompleteListener }
+            if (activeCount==0) { store.setMonitorStatus("No active location alarms");complete(c);return@addOnCompleteListener }
+            if (geofenceCount > 50) { store.setMonitorStatus("ERROR: maximum 50 geofences (${activeCount} alarms)");complete(c);return@addOnCompleteListener }
             val request=GeofencingRequest.Builder().setInitialTrigger(0).apply {
-                active.forEach { alarm ->
-                    addGeofence(Geofence.Builder().setRequestId("in:${alarm.id}")
-                        .setCircularRegion(alarm.latitude,alarm.longitude,alarm.radiusMetres.toFloat())
-                        .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER)
-                        .setNotificationResponsiveness(30_000)
-                        .setExpirationDuration(Geofence.NEVER_EXPIRE).build())
-                    if(alarm.direction==GeofenceDirection.EXIT) {
-                        addGeofence(Geofence.Builder().setRequestId("leave:${alarm.id}")
-                            .setCircularRegion(alarm.latitude,alarm.longitude,alarm.radiusMetres.toFloat())
-                            .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
-                            .setNotificationResponsiveness(30_000)
-                            .setExpirationDuration(Geofence.NEVER_EXPIRE).build())
-                    }
-                    addGeofence(Geofence.Builder().setRequestId("out:${alarm.id}")
-                        .setCircularRegion(alarm.latitude,alarm.longitude,alarm.radiusMetres*1.25f)
-                        .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
-                        .setNotificationResponsiveness(30_000)
-                        .setExpirationDuration(Geofence.NEVER_EXPIRE).build())
-                }
+                appActive.forEach { alarm -> addTarget(alarm.id,alarm) }
+                widgetActive.forEach { (widgetId,alarm) -> addTarget("widget:$widgetId",alarm) }
             }.build()
             try {
                 client.addGeofences(request,pending(c))
-                    .addOnSuccessListener { store.setMonitorStatus("Registered ${active.size} location preset(s)") }
+                    .addOnSuccessListener { store.setMonitorStatus("Registered $activeCount location alarm(s)") }
                     .addOnFailureListener { err -> store.setMonitorStatus("Registration failed: ${err.message ?: "location service"}") }
                     .addOnCompleteListener { complete(c) }
             } catch (e: SecurityException) {
                 store.setMonitorStatus("Registration failed: ${e.message}");complete(c)
             }
         }
+    }
+    private fun GeofencingRequest.Builder.addTarget(key:String,alarm:AlarmPreset) {
+                    addGeofence(Geofence.Builder().setRequestId("in:$key")
+                        .setCircularRegion(alarm.latitude,alarm.longitude,alarm.radiusMetres.toFloat())
+                        .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER)
+                        .setNotificationResponsiveness(30_000)
+                        .setExpirationDuration(Geofence.NEVER_EXPIRE).build())
+                    if(alarm.direction==GeofenceDirection.EXIT) {
+                        addGeofence(Geofence.Builder().setRequestId("leave:$key")
+                            .setCircularRegion(alarm.latitude,alarm.longitude,alarm.radiusMetres.toFloat())
+                            .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
+                            .setNotificationResponsiveness(30_000)
+                            .setExpirationDuration(Geofence.NEVER_EXPIRE).build())
+                    }
+                    addGeofence(Geofence.Builder().setRequestId("out:$key")
+                        .setCircularRegion(alarm.latitude,alarm.longitude,alarm.radiusMetres*1.25f)
+                        .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
+                        .setNotificationResponsiveness(30_000)
+                        .setExpirationDuration(Geofence.NEVER_EXPIRE).build())
     }
 }

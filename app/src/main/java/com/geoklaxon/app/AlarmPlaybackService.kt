@@ -25,6 +25,7 @@ class AlarmPlaybackService : Service() {
         private const val EXTRA_ID="preset_id"
         private const val EXTRA_TOKEN="session_token"
         private const val EXTRA_PRESET="preset"
+        private const val EXTRA_WIDGET_ID="widget_id"
         fun stopPreset(context: Context, id: String) {
             runCatching {
                 context.startService(Intent(context,AlarmPlaybackService::class.java).apply {
@@ -32,27 +33,34 @@ class AlarmPlaybackService : Service() {
                 })
             }
         }
-        fun start(context: Context, preset: AlarmPreset) {
+        fun start(context: Context, preset: AlarmPreset, widgetId: Int?=null) {
             val i=Intent(context,AlarmPlaybackService::class.java).apply {
                 action=START
                 putExtra(EXTRA_ID,preset.id)
                 putExtra(EXTRA_PRESET,preset)
+                if(widgetId!=null) putExtra(EXTRA_WIDGET_ID,widgetId)
             }
             try { ContextCompat.startForegroundService(context,i) }
             catch (e: Exception) {
                 // Restrictive OEMs or Android background-start policy can refuse playback.
                 AlarmStore(context).setMonitorStatus("Alarm service blocked: ${e.javaClass.simpleName}")
-                showFallbackNotification(context,preset)
+                showFallbackNotification(context,preset,widgetId)
             }
         }
-        private fun showFallbackNotification(c: Context,p: AlarmPreset) {
+        private fun showFallbackNotification(c: Context,p: AlarmPreset,widgetId:Int?) {
             val nm=c.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(NotificationChannel(CHANNEL,"GeoKlaxon alarms",NotificationManager.IMPORTANCE_HIGH))
             val pi=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val dismiss=PendingIntent.getService(c,p.id.hashCode(),Intent(c,AlarmPlaybackService::class.java).apply {
+                action=STOP_PRESET;putExtra(EXTRA_ID,p.id)
+                if(widgetId!=null) putExtra(EXTRA_WIDGET_ID,widgetId)
+                data=Uri.parse("geoklaxon://fallback-dismiss/${p.id}")
+            },PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             nm.notify(NOTIFICATION,NotificationCompat.Builder(c,CHANNEL)
             .setSmallIcon(com.geoklaxon.app.R.drawable.ic_notification).setContentTitle("GEOKLAXON: ${p.name}")
-                .setContentText("Tap to open. Android prevented alarm playback.")
-                .setContentIntent(pi).setPriority(NotificationCompat.PRIORITY_MAX).build())
+                .setContentText("Playback blocked — check lock-screen alarm access")
+                .setContentIntent(pi).setPriority(NotificationCompat.PRIORITY_MAX).setOngoing(true)
+                .addAction(0,"DISMISS",dismiss).build())
         }
     }
     private var active: AlarmPreset?=null
@@ -61,6 +69,7 @@ class AlarmPlaybackService : Service() {
     private var mixer: ToneMixer?=null
     private var tts: TextToSpeech?=null
     private var vibrator: Vibrator?=null
+    private var activeWidgetId:Int?=null
     private val handler=Handler(Looper.getMainLooper())
     private val speech=object: Runnable {
         override fun run() {
@@ -84,6 +93,7 @@ class AlarmPlaybackService : Service() {
                 stopPlayback()
                 token=UUID.randomUUID().toString()
                 active=p
+                activeWidgetId=intent.getIntExtra(EXTRA_WIDGET_ID,-1).takeIf { it>=0 }
                 val notification=notification(p,token)
                 try {
                     if(Build.VERSION.SDK_INT>=29) startForeground(NOTIFICATION,notification,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
@@ -119,13 +129,42 @@ class AlarmPlaybackService : Service() {
             STOP_PRESET -> {
                 if(active?.id==intent.getStringExtra(EXTRA_ID)) {
                     stopPlayback();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf()
-                } else if(active==null) stopSelf()
+                } else if(active==null) {
+                    // This is the fallback-notification path: playback never
+                    // started, so there is no foreground notification to remove.
+                    val widgetId=intent.getIntExtra(EXTRA_WIDGET_ID,-1).takeIf { it>=0 }
+                    if(widgetId!=null) {
+                        WidgetAlarmStore.remove(this,widgetId)
+                        WidgetAlarmStore.setPromptTimer(this,widgetId,false)
+                        WidgetAlarmNotification.cancel(this,widgetId)
+                        WidgetProvider.refreshAll(this)
+                    }
+                    getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
+                    stopSelf()
+                }
             }
             STOP, SNOOZE -> {
                 if(intent.getStringExtra(EXTRA_TOKEN)==token && active!=null) {
                     val current=active!!
-                    if(intent.action==SNOOZE) ClockScheduler.snooze(this,current)
-                    else disarmAfterDismiss(current)
+                    if(intent.action==SNOOZE) {
+                        if(current.type==TriggerType.TIMER) {
+                            val widgetId=activeWidgetId
+                            if(widgetId!=null) WidgetAlarmScheduler.snooze(this,widgetId,current)
+                            else {
+                                val now=System.currentTimeMillis()
+                                val snoozed=current.copy(
+                                    enabled=true,
+                                    timerStartedAt=now,
+                                    timerEndAtMillis=now+current.snoozeMinutes*60_000L,
+                                    timerPaused=false,
+                                    timerRemainingSeconds=current.snoozeMinutes*60)
+                                AlarmStore(this).put(snoozed)
+                                ClockScheduler.schedule(this,snoozed)
+                                TimedAlarmNotification.sync(this)
+                                WidgetProvider.refreshAll(this)
+                            }
+                        } else ClockScheduler.snooze(this,current)
+                    } else disarmAfterDismiss(current)
                     stopPlayback();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf()
                 }
             }
@@ -142,9 +181,18 @@ class AlarmPlaybackService : Service() {
         return direct ?: AlarmStore(this).get(intent.getStringExtra(EXTRA_ID) ?: "")
     }
     private fun disarmAfterDismiss(current:AlarmPreset) {
+        val widgetId=activeWidgetId
+        if(widgetId!=null) {
+            getSystemService(AlarmManager::class.java).cancel(WidgetAlarmScheduler.pendingForReceiver(this,widgetId))
+            WidgetAlarmStore.remove(this,widgetId)
+            WidgetAlarmStore.setPromptTimer(this,widgetId,false)
+            WidgetAlarmNotification.cancel(this,widgetId)
+            WidgetProvider.refreshAll(this)
+            return
+        }
         val store=AlarmStore(this)
         store.get(current.id)?.let { saved ->
-            if(saved.enabled) store.put(saved.copy(enabled=false))
+            if(saved.enabled) store.put(saved.copy(enabled=false,timerStartedAt=0L,timerEndAtMillis=0L,timerPaused=false,timerRemainingSeconds=0))
             ClockScheduler.cancel(this,current.id)
             ClockScheduler.cancelSnooze(this,current.id)
             GeofenceRegistrar.requestSync(this)
@@ -182,6 +230,7 @@ class AlarmPlaybackService : Service() {
             runCatching {(getSystemService(AUDIO_SERVICE) as AudioManager).abandonAudioFocusRequest(request)}
         }
         focusRequest=null
+        activeWidgetId=null
         active=null
     }
     override fun onDestroy() { stopPlayback();super.onDestroy() }
@@ -229,7 +278,12 @@ private class ToneMixer(private val preset:AlarmPreset) {
                     // Beeps are the normal opening cue, but every other enabled layer
                     // becomes an immediate fallback when the beep control is at zero.
                     val fallback= preset.beepLevel<=0
-                    val ring=if(fallback || elapsed>=RING_START_MS) preset.ringLevel/100.0 * escalation else 0.0
+                    // Never allow a profile with every layer disabled to produce a
+                    // silent alarm. Ring is the least surprising emergency fallback.
+                    val fallbackRing=if(preset.beepLevel<=0 && preset.ringLevel<=0 &&
+                        preset.noiseLevel<=0 && preset.voiceLevel<=0 && preset.screamLevel<=0 &&
+                        preset.inverseSineLevel<=0) 75 else preset.ringLevel
+                    val ring=if(fallback || elapsed>=RING_START_MS) fallbackRing/100.0 * escalation else 0.0
                     val noise=if(fallback || elapsed>=NOISE_START_MS) preset.noiseLevel/100.0 * escalation else 0.0
                     val scream=if(fallback || elapsed>=VOICE_START_MS) preset.screamLevel/100.0 * escalation else 0.0
                     val inverseSine=if(fallback || elapsed>=RING_START_MS) preset.inverseSineLevel/100.0 * escalation else 0.0

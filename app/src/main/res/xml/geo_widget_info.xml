@@ -1,0 +1,6 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="96dp" android:minHeight="48dp"
+    android:targetCellWidth="2" android:targetCellHeight="1"
+    android:resizeMode="horizontal|vertical" android:updatePeriodMillis="900000"
+    android:initialLayout="@layout/widget_alarm"
+    android:widgetCategory="home_screen" />

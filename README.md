@@ -1,6 +1,6 @@
-# GeoKlaxon! — Android 0.2.1
+# GeoKlaxon! — Android 0.2.3 (build 24)
 
-**This directory contains actual source code**, created as a fresh project rather than copied from the earlier GeoKlaxon archives. It is **not an APK** and has not yet passed a full Android/Gradle build or been tested on a phone.
+This directory contains the Android source and a locally assembled debug APK. It has passed the debug unit tests and APK build on the development Mac; physical-device and OEM background-behaviour testing are still required.
 
 ## Open on the Mac
 
@@ -9,7 +9,7 @@
 3. Open the extracted `GeoKlaxon` folder in Android Studio (`File → Open`). Android Studio can resolve the Gradle project with Gradle 8.11.1 and JDK 17.
 4. If your existing repo is empty, copy the *contents* of the extracted folder into `/Users/icrucrob/Documents/GitHub/Geo_Klaxon` (keep `.git` intact).
 5. Sync Gradle, then select `app` and **Run** on an Android device with Google Play services.
-6. Run `gradle :app:assembleDebug :app:testDebugUnitTest` if Gradle 8.11.1 is installed, or use Android Studio's Build and Test commands. An automated GitHub Actions build is configured but not executed.
+6. Run `JAVA_HOME=<JDK-17> /opt/homebrew/bin/gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug`, or use Android Studio's Build and Test commands.
 
 **Gradle Wrapper limitation:** the official `gradle-wrapper.jar` binary is not bundled because it could not be fetched in this offline build environment. `gradle/wrapper/gradle-wrapper.properties` specifies Gradle 8.11.1. To generate the official wrapper using an installed Gradle 8.11.1, run `gradle wrapper --gradle-version 8.11.1` once and then use `./gradlew` normally. Do not mistake the absence of the wrapper JAR for an Android source issue.
 
@@ -21,17 +21,22 @@
 - One-shot and persistent alarms; one-shot disarms when triggered or dismissed. Editing an alarm re-arms it. Exit at 125% of radius plus cooldown prevents repeated location alarms.
 - Armed clock and timer alarms show persistent lock-screen notifications. Timers show live countdowns on the home screen, widget and notification.
 - Four independently adjustable sound layers: beep, phone-style ring, generated brown noise and Android TTS, with three presets, volume escalation, vibration, snooze and dismissal.
-- Home-screen widgets with a per-widget alarm selection, live timer countdowns and timer pause/resume interaction.
+- Home-screen 2×1 widgets with a per-widget alarm selection, live horizontal timer countdowns, tap-to-pause/resume and visible disarm control; resize one to 2×2 for a compact overview of active alarms and timers.
 - OpenStreetMap vector basemap via MapLibre/OpenFreeMap with towns, villages, railway stations and POIs; tap to place and accurate great-circle fence geometry. **No map API key.**
 - Optional UK postcode/place lookup at `api.postcodes.io`. Only lookup needs internet.
 - System diagnostics for missing permissions and geofence registration results.
 - Default spoken warning: `Arrgggh`; tapping the spoken-warning field selects the existing text for replacement.
+- Alarm-name fields select their existing text on focus. Time widgets choose either the next one-shot occurrence or weekly days; geo widgets arm directly after setup.
+- Widget setup lets each timer, time alarm and geoklaxon choose BEEP ONLY, RANDOM or SKUNK sound output.
+- Newly armed clock alarms include the currently configured minute; post-fire repeat scheduling remains strictly next-occurrence to prevent duplicate rings.
+- A blocked geo widget opens a permission-recovery screen with a location request/settings route and refreshes registration when access changes.
+- All widget types have pause/resume and cancel controls; paused geo widgets stop consuming geofence/location monitoring.
 
 ## Permission setup
 
 ## APK asset
 
-The debug APK is available at [release/GeoKlaxon-0.2.0-debug.apk](release/GeoKlaxon-0.2.0-debug.apk). SHA-256: `20b1d5ee79976e48841f6796a9b131502ec397c9c87b132746d43e1b914f69c2`.
+The current debug APK is available at [app/build/outputs/apk/debug/app-debug.apk](app/build/outputs/apk/debug/app-debug.apk). SHA-256: `e4ef1d040038401a6140bb48256bc657472ec53604c9078a500d7107e53bba5c`.
 
 - Android 10+: grant precise foreground location and **Allow all the time** background location through system settings (Android 11+).
 - Android 13+: grant notifications. Android 12+: grant **Alarms & reminders** for precise clock delivery.
@@ -40,7 +45,7 @@ The debug APK is available at [release/GeoKlaxon-0.2.0-debug.apk](release/GeoKla
 
 ## Known risks — NOT release-ready
 
-1. **No APK build/device testing has been performed.** The environment has a Kotlin/JVM compiler but no Android SDK, Gradle or dependency downloads. Source should be compiled and errors corrected in Android Studio before relying on it.
+1. **No physical-device or OEM matrix testing has been performed in this review.** The source passes `testDebugUnitTest` and `assembleDebug` locally, but Android Studio/device verification is still required before relying on it.
 2. Android geofence callbacks can arrive **several minutes late**. This alpha does not offer an active foreground high-frequency journey tracking mode and **must not** be relied on to wake you before a train stop.
 3. Android can suppress background service launches, full-screen intents or notification visibility. There is a notification-only fallback, but it cannot always produce the requested audible alarm.
 4. Google Play services geofencing is required even though map display is entirely offline.

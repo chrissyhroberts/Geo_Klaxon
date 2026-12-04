@@ -44,16 +44,12 @@ object TimedAlarmNotification {
             return
         }
         val next=runCatching {
-            if(alarm.type==TriggerType.TIMER) {
-                val started=if(alarm.timerStartedAt>0L) alarm.timerStartedAt else System.currentTimeMillis()
-                val duration=if(alarm.timerRemainingSeconds>0) alarm.timerRemainingSeconds else alarm.timerSeconds
-                Instant.ofEpochMilli(started+duration*1000L)
-            }
+            if(alarm.type==TriggerType.TIMER) Instant.ofEpochMilli(TimerMath.endAtMillis(alarm))
             else ClockLogic.nextTime(alarm,Instant.now(),ZoneId.systemDefault())
         }.getOrNull()
         val timerRemaining=if(alarm.type==TriggerType.TIMER) {
             if(alarm.timerPaused) alarm.timerRemainingSeconds
-            else ((next?.toEpochMilli()?.minus(System.currentTimeMillis()) ?: 0L)/1000L).toInt().coerceAtLeast(0)
+            else TimerMath.remainingSeconds(alarm)
         } else 0
         val whenText=if(alarm.type==TriggerType.TIMER) {
             if(alarm.timerPaused) "PAUSED • ${formatDuration(timerRemaining)}"
@@ -93,6 +89,10 @@ object TimedAlarmNotification {
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+        if (alarm.type==TriggerType.TIMER && !alarm.timerPaused && next!=null) {
+            // Let SystemUI keep the countdown live even if the app process is reclaimed.
+            builder.setWhen(next.toEpochMilli()).setUsesChronometer(true).setChronometerCountDown(true)
+        }
         if(alarm.type==TriggerType.TIMER) builder.addAction(0,if(alarm.timerPaused) "RESUME" else "PAUSE",pause)
         if(alarm.type==TriggerType.TIMER) builder.addAction(0,"+1 MIN",addMinute)
         builder.addAction(0,"DISARM",toggle)

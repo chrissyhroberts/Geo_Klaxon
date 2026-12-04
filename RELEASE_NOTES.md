@@ -1,3 +1,54 @@
+# GeoKlaxon 0.2.3 (build 24)
+
+## Alarm timing and widget sound profiles
+
+- Clock alarms armed during their configured minute now target that minute instead of skipping to the following occurrence.
+- Repeating alarms still use strict next-occurrence scheduling after firing, preventing same-minute retriggers.
+- Timer, time-alarm and geoklaxon widget setup now exposes BEEP ONLY, RANDOM and SKUNK sound profiles.
+
+## Verification
+
+- `:app:testDebugUnitTest` — passed.
+- `:app:assembleDebug` — passed.
+
+# GeoKlaxon 0.2.3 (build 23)
+
+## Reliability and architecture fixes
+
+- Made the timer deadline authoritative across the app, notification and widget surfaces.
+- Kept `+1 MIN` runtime extensions separate from the saved timer duration.
+- Cleared stale timer deadlines when re-arming or disabling a timer.
+- Added a one-time migration for legacy presets whose saved duration was overwritten by runtime changes.
+- Fixed time and geo widget configuration activities to report successful completion to the launcher.
+- Made widget configuration writes synchronous and stabilized `AlarmPreset` Java serialization.
+- Added live SystemUI chronometers for lock-screen timer notifications.
+- Added a dismiss action for the playback-fallback notification.
+- Corrected widget geofence disarm routing, boot-state reset, stale widget schedule cancellation, and geofence-capacity accounting.
+- Added regression tests for timer deadline, paused remainder and saved-duration separation.
+- Timer widgets are now transient launchers: tap, enter a name and H/M/S, press GO; the runtime disappears when stopped and never becomes an app preset.
+- Timer, time-alarm and geoklaxon widgets remain separate desktop widget types with concise baseline labels and live state when active.
+- Completing widget setup now removes the setup task, returning to the launcher instead of exposing the open GeoKlaxon app underneath.
+- Widget timer snooze now re-arms the widget-owned countdown instead of writing the extra time only to the app alarm store.
+- A running 1×1 timer widget ignores taps until that timer is dismissed or finishes, preventing accidental second timers.
+- Added a System Check warning and settings route for Android 14+ full-screen alarm access needed for locked-screen alarm presentation.
+- 1×1 widgets remain single-action controls; resizing one to 2×2 shows a compact overview of up to five active alarms/timers.
+- If Android blocks background playback, the fallback notification now cleans up the widget-owned alarm when dismissed and points to the lock-screen access check.
+- Widget timer notifications now always include PAUSE/RESUME alongside +1 MIN and DISARM.
+- Widget setup activities use a separate task, so pressing GO returns to the launcher rather than the open app dashboard.
+- Standard widgets now default to 2×1 cells, show timer H/M/S horizontally, pause/resume from the main surface, and expose a visible disarm control.
+- Alarm-name fields now select all existing text on focus.
+- Simplified time-widget scheduling to NEXT TIME or weekly DAYS, removing the conflicting date picker.
+- Fixed configured geo widgets reopening setup instead of arming when tapped.
+- Geo widgets showing CHECK PERMISSIONS now open a recovery setting that can request precise location or open background-location settings.
+- All widget types now expose PAUSE/RESUME and CANCEL, with pause state kept separate from cancelling the widget configuration.
+- Corrected over-one-day widget countdown formatting to compact `Xd HH:MM:SS` output.
+
+## Verification
+
+- `:app:testDebugUnitTest` — passed.
+- `:app:assembleDebug` — passed.
+- Physical-device and OEM background-behaviour testing remains outstanding.
+
 # GeoKlaxon 0.2.1
 
 ## Fixes

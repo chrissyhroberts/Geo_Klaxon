@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -78,51 +79,141 @@ class MainActivity : ComponentActivity() {
             val change=stateVersion.intValue
             var screen by remember { mutableStateOf("home") }
             var editing by remember { mutableStateOf(AlarmPreset()) }
-            val presets=remember(change,screen) { AlarmStore(activity).list() }
+            var editingWidgetId by remember { mutableStateOf<Int?>(null) }
+            LaunchedEffect(Unit) {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    ContextCompat.checkSelfPermission(
+                        activity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    delay(400L)
+                    permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                }
+            }
+            fun openEditor(p: AlarmPreset) {
+                // Enter the editor first. Widget metadata is optional and must
+                // never be able to prevent ordinary app alarms from opening.
+                editingWidgetId = null
+                editing = p
+                screen = "edit"
+                val widgetId = p.id
+                    .takeIf { it.startsWith("widget-") }
+                    ?.removePrefix("widget-")
+                    ?.toIntOrNull()
+                if (widgetId != null) {
+                    runCatching {
+                        if (WidgetAlarmStore.get(activity, widgetId) != null) {
+                            editingWidgetId = widgetId
+                        }
+                    }
+                }
+            }
+            val presets=remember(change,screen) {
+                AlarmStore(activity).list()
+            }
+            val widgetPresets=remember(change,screen) {
+                WidgetProvider.allWidgetIds(activity).mapNotNull { widgetId ->
+                    WidgetAlarmStore.get(activity,widgetId)
+                }
+            }
             MaterialTheme(colorScheme=darkColorScheme(primary=HotPink,secondary=Cyan,tertiary=Acid,
                 background=Ink,surface=Dark,onPrimary=Ink,onSurface=White)) {
                 Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Ink,Color(0xFF25103C),Ink)))) {
                     when(screen) {
-                        "home" -> Dashboard(presets,
-                            onCreate={type->createNewPreset(type) { preset -> editing=preset;screen="edit" }},
-                            onEdit={editing=it;screen="edit"},
+                        "home" -> Dashboard(presets,widgetPresets,
+                            onCreate={type->createNewPreset(type) { preset -> editingWidgetId=null;editing=preset;screen="edit" }},
+                            onEdit={p -> openEditor(p)},
                             onToggle={p->
-                                if(!p.enabled) AlarmStore(activity).setInside(p.id,false)
-                                AlarmStore(activity).put(p.copy(enabled=!p.enabled))
-                                AlarmCoordinator.changed(activity,p.id);stateVersion.intValue++
+                                val widgetId=p.id.takeIf { it.startsWith("widget-") }?.removePrefix("widget-")?.toIntOrNull()
+                                if(widgetId!=null && WidgetAlarmStore.get(activity,widgetId)!=null) {
+                                    WidgetAlarmScheduler.toggle(activity,widgetId,WidgetAlarmStore.get(activity,widgetId)!!)
+                                    stateVersion.intValue++
+                                } else {
+                                    if(!p.enabled) AlarmStore(activity).setInside(p.id,false)
+                                    val turningOn=!p.enabled
+                                    val updated=when {
+                                        turningOn && p.type==TriggerType.TIMER -> p.copy(
+                                            enabled=true,timerStartedAt=System.currentTimeMillis(),timerEndAtMillis=0L,
+                                            timerPaused=false,timerRemainingSeconds=0)
+                                        !turningOn && p.type==TriggerType.TIMER -> p.copy(
+                                            enabled=false,timerStartedAt=0L,timerEndAtMillis=0L,
+                                            timerPaused=false,timerRemainingSeconds=0)
+                                        else -> p.copy(enabled=turningOn)
+                                    }
+                                    AlarmStore(activity).put(updated)
+                                    AlarmCoordinator.changed(activity,updated.id);stateVersion.intValue++
+                                }
                             },
-                            onAddMinute={p->{
-                                ClockScheduler.addTimerMinute(activity,p)
-                                TimedAlarmNotification.sync(activity)
-                                WidgetProvider.refreshAll(activity)
+                            onAddMinute={p ->
+                                val widgetId=p.id.takeIf { it.startsWith("widget-") }?.removePrefix("widget-")?.toIntOrNull()
+                                if(widgetId!=null && WidgetAlarmStore.get(activity,widgetId)!=null) {
+                                    WidgetAlarmScheduler.addMinute(activity,widgetId,WidgetAlarmStore.get(activity,widgetId)!!)
+                                } else {
+                                    ClockScheduler.addTimerMinute(activity,p)?.let { updated ->
+                                        AlarmCoordinator.changed(activity,updated.id)
+                                        // All surfaces read the same persisted runtime timer.
+                                        TimedAlarmNotification.sync(activity)
+                                        WidgetProvider.refreshAll(activity)
+                                    }
+                                }
+                                Toast.makeText(activity,"+1 minute added",Toast.LENGTH_SHORT).show()
                                 stateVersion.intValue++
-                            }},
+                            },
                             onTest={AlarmPlaybackService.start(activity,it)},
-                            onSettings={screen="settings"})
+                            onSettings={screen="settings"},
+                            onRefresh={stateVersion.intValue++})
                         "settings" -> SettingsPanel(
                             warnings=AlarmCoordinator.status(activity),
                             onBack={screen="home"},
                             onPermissions={openPermissions()})
-                        "edit" -> Editor(initial=editing,onBack={screen="home"},onSave={p->
+                        "edit" -> Editor(initial=editing,onBack={editingWidgetId=null;screen="home"},onSave={p->
                             // Saving an alarm is also the deliberate re-arm gesture,
                             // including after a one-shot alarm has fired.
                             val saved=p.copy(enabled=true,mode=if(p.type==TriggerType.TIMER) AlarmMode.ONE_SHOT else p.mode,
                                 timerStartedAt=if(p.type==TriggerType.TIMER) System.currentTimeMillis() else p.timerStartedAt,
+                                timerEndAtMillis=if(p.type==TriggerType.TIMER) 0L else p.timerEndAtMillis,
                                 timerPaused=if(p.type==TriggerType.TIMER) false else p.timerPaused,
                                 timerRemainingSeconds=if(p.type==TriggerType.TIMER) 0 else p.timerRemainingSeconds)
-                            if(editing.latitude!=saved.latitude || editing.longitude!=saved.longitude || editing.radiusMetres!=saved.radiusMetres)
+                            if(editingWidgetId==null && (editing.latitude!=saved.latitude || editing.longitude!=saved.longitude || editing.radiusMetres!=saved.radiusMetres))
                                 AlarmStore(activity).setInside(p.id,false)
-                            AlarmStore(activity).put(saved)
-                            AlarmCoordinator.changed(activity,saved.id)
+                            val widgetId=editingWidgetId
+                            if(widgetId!=null) {
+                                val widgetSaved=saved.copy(id="widget-$widgetId",enabled=false,mode=AlarmMode.ONE_SHOT,
+                                    timerStartedAt=0L,timerEndAtMillis=0L,timerPaused=false,timerRemainingSeconds=0)
+                                WidgetAlarmStore.put(activity,widgetId,widgetSaved)
+                                WidgetAlarmStore.setKind(activity,widgetId,when(saved.type) {
+                                    TriggerType.TIMER->WidgetKind.TIMER
+                                    TriggerType.TIME->WidgetKind.TIME
+                                    else->WidgetKind.GEO
+                                })
+                                WidgetAlarmStore.setPromptTimer(activity,widgetId,saved.type==TriggerType.TIMER)
+                                WidgetAlarmNotification.cancel(activity,widgetId)
+                                WidgetProvider.refreshAll(activity)
+                                editingWidgetId=null
+                            } else {
+                                AlarmStore(activity).put(saved)
+                                AlarmCoordinator.changed(activity,saved.id)
+                            }
                             stateVersion.intValue++
                             screen="home"
                         },onDelete={p->
-                            ClockScheduler.cancel(activity,p.id)
-                            ClockScheduler.cancelSnooze(activity,p.id)
-                            AlarmStore(activity).delete(p.id)
-                            AlarmCoordinator.changed(activity,p.id)
-                            stateVersion.intValue++
-                            screen="home"
+                            val widgetId=editingWidgetId
+                            if(widgetId!=null) {
+                                WidgetAlarmStore.remove(activity,widgetId)
+                                WidgetAlarmStore.setPromptTimer(activity,widgetId,false)
+                                WidgetAlarmNotification.cancel(activity,widgetId)
+                                WidgetProvider.refreshAll(activity)
+                                editingWidgetId=null
+                                screen="home"
+                            } else {
+                                ClockScheduler.cancel(activity,p.id)
+                                ClockScheduler.cancelSnooze(activity,p.id)
+                                AlarmStore(activity).delete(p.id)
+                                AlarmCoordinator.changed(activity,p.id)
+                                stateVersion.intValue++
+                                screen="home"
+                            }
                         },onRequestLocationPermission={openPermissions()})
                     }
                 }
@@ -155,6 +246,10 @@ class MainActivity : ComponentActivity() {
         }
         if(Build.VERSION.SDK_INT>=31 && !getSystemService(AlarmManager::class.java).canScheduleExactAlarms()) {
             startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:$packageName")))
+            return
+        }
+        if(Build.VERSION.SDK_INT>=34 && !getSystemService(android.app.NotificationManager::class.java).canUseFullScreenIntent()) {
+            startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,Uri.parse("package:$packageName")))
             return
         }
         startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
@@ -203,12 +298,22 @@ private fun NeonCard(modifier:Modifier=Modifier,content:@Composable ColumnScope.
 
 @Composable
 private fun Dashboard(
-    presets:List<AlarmPreset>,
+    presets:List<AlarmPreset>,widgetPresets:List<AlarmPreset>,
     onCreate:(TriggerType)->Unit,onEdit:(AlarmPreset)->Unit,onToggle:(AlarmPreset)->Unit,
-    onAddMinute:(AlarmPreset)->Unit,onTest:(AlarmPreset)->Unit,onSettings:()->Unit
+    onAddMinute:(AlarmPreset)->Unit,
+    onTest:(AlarmPreset)->Unit,onSettings:()->Unit,onRefresh:()->Unit
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val runningTimers=presets.filter { it.enabled && it.type==TriggerType.TIMER }
+    val runningTimers=(presets+widgetPresets).filter { it.enabled && it.type==TriggerType.TIMER }
+    // Notification and widget actions update the shared store outside Compose.
+    // Reload the home snapshot while it is visible so those actions are reflected
+    // immediately instead of waiting for a navigation or lifecycle change.
+    LaunchedEffect(Unit) {
+        while(true) {
+            delay(500L)
+            onRefresh()
+        }
+    }
     LaunchedEffect(runningTimers.map { it.id to it.timerStartedAt }) {
         while(true) {
             now=System.currentTimeMillis()
@@ -258,42 +363,76 @@ private fun Dashboard(
             Text("Start with TIME for a seven-day wake-up call, or PLACE for a station warning.")
         }
         presets.forEach { a->
-            NeonCard(Modifier.fillMaxWidth().padding(bottom=10.dp)) {
-                Row(verticalAlignment=Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(a.name.uppercase(),fontWeight=FontWeight.Black,fontSize=19.sp,color=if(a.enabled)Lime else White)
-                        Text("${displayTrigger(a.type)} • ${a.direction} • ${a.mode} • ${a.intensity}",color=Cyan,fontSize=11.sp)
-                        Text(if(a.type==TriggerType.TIME) "%02d:%02d".format(a.hour,a.minute)
-                            else if(a.type==TriggerType.TIMER) formatTimer(a.timerSeconds)
-                            else if(a.type==TriggerType.PLACE) "${a.radiusMetres/1000.0} km radius"
-                            else "%02d:%02d + %d min window • %.1f km".format(a.hour,a.minute,a.windowMinutes,a.radiusMetres/1000.0),
-                            fontSize=15.sp,color=Acid)
-                    }
-                    Switch(checked=a.enabled,onCheckedChange={onToggle(a)},
-                        colors=SwitchDefaults.colors(checkedTrackColor=Lime,checkedThumbColor=Ink))
-                }
-                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick={onEdit(a)},modifier=Modifier.weight(1f)) {Text("EDIT",color=Cyan)}
-                    OutlinedButton(onClick={onTest(a)},modifier=Modifier.weight(1f)) {Text("TEST SOUND",color=Acid)}
-                }
+            PresetCard(a,onEdit,onToggle,onTest)
+        }
+        if (widgetPresets.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text("ACTIVE WIDGETS",color=Acid,fontWeight=FontWeight.Black,fontSize=21.sp)
+            Text("These are transient widget alarms, not saved app presets.",color=Color.LightGray,fontSize=12.sp)
+            Spacer(Modifier.height(8.dp))
+            widgetPresets.forEach { a ->
+                PresetCard(a,onEdit,onToggle,onTest)
             }
         }
         Spacer(Modifier.height(8.dp))
-        Text("WIDGETS: long-press your home screen → Widgets → GeoKlaxon. Choose a saved alarm for each widget.",color=Color.LightGray,fontSize=12.sp)
+        Text("WIDGETS: long-press your home screen → Widgets. Each widget is transient and does not create a saved app preset.",color=Color.LightGray,fontSize=12.sp)
+        Text(
+            "VERSION ${BuildConfig.VERSION_NAME} • BUILD ${BuildConfig.VERSION_CODE}",
+            color=Color.LightGray.copy(alpha=.75f),
+            fontSize=10.sp,
+            modifier=Modifier.fillMaxWidth().padding(top=4.dp),
+            textAlign=TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun PresetCard(
+    alarm:AlarmPreset,
+    onEdit:(AlarmPreset)->Unit,
+    onToggle:(AlarmPreset)->Unit,
+    onTest:(AlarmPreset)->Unit
+) {
+    NeonCard(Modifier.fillMaxWidth().padding(bottom=10.dp)) {
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(alarm.name.uppercase(),fontWeight=FontWeight.Black,fontSize=19.sp,color=if(alarm.enabled)Lime else White)
+                Text("${displayTrigger(alarm.type)} • ${alarm.direction} • ${alarm.mode} • ${alarm.intensity}",color=Cyan,fontSize=11.sp)
+                Text(if(alarm.type==TriggerType.TIME) "%02d:%02d".format(alarm.hour,alarm.minute)
+                    else if(alarm.type==TriggerType.TIMER) formatTimer(alarm.timerSeconds)
+                    else if(alarm.type==TriggerType.PLACE) "${alarm.radiusMetres/1000.0} km radius"
+                    else "%02d:%02d + %d min window • %.1f km".format(alarm.hour,alarm.minute,alarm.windowMinutes,alarm.radiusMetres/1000.0),
+                    fontSize=15.sp,color=Acid)
+            }
+            Switch(checked=alarm.enabled,onCheckedChange={onToggle(alarm)},
+                colors=SwitchDefaults.colors(checkedTrackColor=Lime,checkedThumbColor=Ink))
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick={onEdit(alarm)},modifier=Modifier.weight(1f)) {Text("EDIT",color=Cyan)}
+            OutlinedButton(onClick={onTest(alarm)},modifier=Modifier.weight(1f)) {Text("TEST SOUND",color=Acid)}
+        }
     }
 }
 
 @Composable
 private fun RunningTimerCard(timer:AlarmPreset,now:Long,onAddMinute:(AlarmPreset)->Unit) {
-    val remaining=timerRemaining(timer,now)
+    var visibleRemaining by remember(timer.id) { mutableIntStateOf(timerRemaining(timer,now)) }
+    LaunchedEffect(timer.id,timer.timerStartedAt,timer.timerRemainingSeconds,timer.timerPaused) {
+        while(true) {
+            visibleRemaining=timerRemaining(timer,System.currentTimeMillis())
+            delay(1000L)
+        }
+    }
     NeonCard(Modifier.fillMaxWidth()) {
         Row(verticalAlignment=Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(timer.name.uppercase(),color=Lime,fontWeight=FontWeight.Black,fontSize=18.sp)
                 Text(if(timer.timerPaused) "PAUSED" else "RUNNING",color=Cyan,fontWeight=FontWeight.Bold,fontSize=11.sp)
-                Text(formatCountdown(remaining),color=Acid,fontWeight=FontWeight.Black,fontSize=28.sp)
+                Text(formatCountdown(visibleRemaining),color=Acid,fontWeight=FontWeight.Black,fontSize=28.sp)
             }
-            Button(onClick={onAddMinute(timer)},colors=ButtonDefaults.buttonColors(containerColor=HotPink)) {
+            Button(onClick={
+                onAddMinute(timer)
+            },colors=ButtonDefaults.buttonColors(containerColor=HotPink)) {
                 Text("+1 MIN",color=Ink,fontWeight=FontWeight.Black)
             }
         }
@@ -301,10 +440,7 @@ private fun RunningTimerCard(timer:AlarmPreset,now:Long,onAddMinute:(AlarmPreset
 }
 
 private fun timerRemaining(timer:AlarmPreset,now:Long):Int {
-    if(timer.timerPaused) return timer.timerRemainingSeconds
-    val started=if(timer.timerStartedAt>0L) timer.timerStartedAt else now
-    val duration=if(timer.timerRemainingSeconds>0) timer.timerRemainingSeconds else timer.timerSeconds
-    return ((started+duration*1000L-now+999L)/1000L).toInt().coerceAtLeast(0)
+    return TimerMath.remainingSeconds(timer,now)
 }
 
 private fun formatCountdown(seconds:Int):String {
@@ -353,6 +489,7 @@ private fun Editor(initial:AlarmPreset,onBack:()->Unit,onSave:(AlarmPreset)->Uni
     var timePickerOpen by remember(initial.id){mutableStateOf(false)}
     var searchResults by remember(initial.id){mutableStateOf(emptyList<UKPlaceResult>())}
     var error by remember(initial.id){mutableStateOf("")}
+    var nameText by remember(initial.id){mutableStateOf(initial.name)}
     var voiceText by remember(initial.id){mutableStateOf(TextFieldValue(initial.voiceMessage))}
     var voiceHasFocus by remember(initial.id){mutableStateOf(false)}
     LaunchedEffect(voiceHasFocus) {
@@ -408,11 +545,22 @@ private fun Editor(initial:AlarmPreset,onBack:()->Unit,onSave:(AlarmPreset)->Uni
         OutlinedButton(onClick=onBack){Text("← BACK",color=Cyan)}
         NeonCard {
             Text("1  WHAT SETS IT OFF?",fontWeight=FontWeight.Black,color=Acid)
-            Row(horizontalArrangement=Arrangement.spacedBy(5.dp)) {
-                TriggerType.entries.forEach { type->FilterChip(selected=a.type==type,onClick={a=a.copy(type=type)},label={Text(type.name)},modifier=Modifier.weight(1f))}
-            }
+            Text(
+                "${displayTrigger(a.type)} alarm",
+                color=Cyan,
+                fontWeight=FontWeight.Bold,
+                fontSize=16.sp
+            )
+            Text(
+                "Trigger type is fixed after creation. Use BACK to start a different alarm type.",
+                color=Color.LightGray,
+                fontSize=11.sp
+            )
             Text("Name",color=Cyan)
-            OutlinedTextField(value=a.name,onValueChange={a=a.copy(name=it.take(60))},modifier=Modifier.fillMaxWidth(),singleLine=true)
+            SelectAllNameField(initial.id,nameText,"Name") { text ->
+                nameText=text.take(60)
+                a=a.copy(name=nameText)
+            }
             Text("Operating mode",color=Cyan)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 (if(a.type==TriggerType.TIMER) listOf(AlarmMode.ONE_SHOT) else AlarmMode.entries).forEach { mode->
@@ -583,12 +731,19 @@ private fun formatTimer(totalSeconds:Int):String {
 }
 
 @Composable
-private fun TimerDurationPickers(seconds:Int,onChange:(Int)->Unit) {
+fun TimerDurationPickers(seconds:Int,onChange:(Int)->Unit) {
     val safe=seconds.coerceIn(0,604800)
     var days by remember { mutableIntStateOf(safe/86400) }
     var hours by remember { mutableIntStateOf((safe%86400)/3600) }
     var minutes by remember { mutableIntStateOf((safe%3600)/60) }
     var secs by remember { mutableIntStateOf(safe%60) }
+    LaunchedEffect(seconds) {
+        val current=seconds.coerceIn(0,604800)
+        days=current/86400
+        hours=(current%86400)/3600
+        minutes=(current%3600)/60
+        secs=current%60
+    }
     fun emit() { onChange((days*86400+hours*3600+minutes*60+secs).coerceIn(0,604800)) }
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
         TimerWheel("DAYS",days,0,7,Modifier.weight(1f)) { value -> days=value;emit() }

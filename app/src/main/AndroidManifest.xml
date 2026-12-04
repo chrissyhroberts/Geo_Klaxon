@@ -26,17 +26,31 @@
         </activity>
         <activity android:name=".AlarmActivity" android:exported="false"
             android:showWhenLocked="true" android:turnScreenOn="true" />
-        <activity android:name=".WidgetSetupActivity" android:exported="true" />
+        <activity android:name=".WidgetSetupActivity" android:exported="true"
+            android:taskAffinity="com.geoklaxon.app.widget" android:excludeFromRecents="true" />
+        <activity android:name=".WidgetTimerSetupActivity" android:exported="false"
+            android:taskAffinity="com.geoklaxon.app.widget" android:excludeFromRecents="true" />
+        <activity android:name=".WidgetPermissionActivity" android:exported="false"
+            android:taskAffinity="com.geoklaxon.app.widget" android:excludeFromRecents="true" />
         <service android:name=".AlarmPlaybackService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
         <service android:name=".LocationMonitorService" android:exported="false"
             android:foregroundServiceType="location" android:stopWithTask="false" />
         <receiver android:name=".ClockReceiver" android:exported="false" />
         <receiver android:name=".GeofenceReceiver" android:exported="false" />
-        <receiver android:name=".WidgetProvider" android:exported="false">
+        <receiver android:name=".TimerWidgetProvider" android:label="timer" android:exported="false">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
-            <meta-data android:name="android.appwidget.provider" android:resource="@xml/alarm_widget_info" />
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/timer_widget_info" />
         </receiver>
+        <receiver android:name=".TimeWidgetProvider" android:label="Alarm" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/time_widget_info" />
+        </receiver>
+        <receiver android:name=".GeoWidgetProvider" android:label="geoklaxon" android:exported="false">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/geo_widget_info" />
+        </receiver>
+        <receiver android:name=".WidgetAlarmReceiver" android:exported="false" />
         <receiver android:name=".SystemEventsReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

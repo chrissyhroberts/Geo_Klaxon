@@ -9,6 +9,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.location.Location
 import android.net.Uri
 import android.os.IBinder
@@ -39,7 +41,9 @@ class LocationMonitorService : Service() {
         fun sync(context:Context) {
             val c=context.applicationContext
             val presets=AlarmStore(c).list()
-            val hasLocationAlarms=presets.any { it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH) }
+            val widgetIds=WidgetProvider.allWidgetIds(c)
+            val hasLocationAlarms=presets.any { it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH) } ||
+                widgetIds.any { WidgetAlarmStore.get(c,it)?.let { p -> p.enabled && !p.timerPaused && (p.type==TriggerType.PLACE || p.type==TriggerType.BOTH) }==true }
             val hasPermission=ContextCompat.checkSelfPermission(c,Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED ||
                 ContextCompat.checkSelfPermission(c,Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED
             val backgroundReady=GeofenceRegistrar.hasPermission(c)
@@ -57,6 +61,7 @@ class LocationMonitorService : Service() {
     private val client by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private var callback:LocationCallback?=null
     private var lastLocation:Location?=null
+    private var requestIntervalMillis:Long?=null
     private var notificationTargetId:String?=null
 
     override fun onBind(intent:Intent?):IBinder?=null
@@ -79,39 +84,58 @@ class LocationMonitorService : Service() {
         }
         if(intent?.action==TOGGLE) {
             val id=intent.getStringExtra(EXTRA_ID)
-            val store=AlarmStore(this)
-            store.get(id ?: "")?.let { preset ->
-                store.put(preset.copy(enabled=!preset.enabled))
-                notificationTargetId=preset.id
-                AlarmCoordinator.changed(this,preset.id)
+            if (id?.startsWith("widget-")==true) {
+                val widgetId=id.removePrefix("widget-").toIntOrNull()
+                val widgetPreset=widgetId?.let { WidgetAlarmStore.get(this,it) }
+                if (widgetId!=null && widgetPreset!=null) {
+                    notificationTargetId=widgetPreset.id
+                    WidgetAlarmScheduler.toggle(this,widgetId,widgetPreset)
+                }
+            } else {
+                val store=AlarmStore(this)
+                store.get(id ?: "")?.let { preset ->
+                    store.put(preset.copy(enabled=!preset.enabled))
+                    notificationTargetId=preset.id
+                    AlarmCoordinator.changed(this,preset.id)
+                }
             }
         }
         val configured=AlarmStore(this).list().filter { it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH) }
-        if(configured.isEmpty()) {
+        val widgetIds=WidgetProvider.allWidgetIds(this)
+        val widgetConfigured=mutableListOf<AlarmPreset>()
+        for(widgetId in widgetIds) {
+            val alarm=WidgetAlarmStore.get(this,widgetId)
+            if(alarm!=null && alarm.enabled && !alarm.timerPaused && (alarm.type==TriggerType.PLACE || alarm.type==TriggerType.BOTH)) widgetConfigured.add(alarm)
+        }
+        if(configured.isEmpty() && widgetConfigured.isEmpty()) {
             getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
             stopSelf();return START_NOT_STICKY
         }
         startForeground(NOTIFICATION,notification(lastLocation))
-        if(configured.any { it.enabled && it.type!=TriggerType.TIME }) startMonitoring() else stopMonitoring()
+        startMonitoring(desiredInterval(lastLocation))
         return START_STICKY
     }
 
-    private fun startMonitoring() {
-        if(callback!=null) return
+    private fun startMonitoring(intervalMillis:Long) {
+        if(callback!=null && requestIntervalMillis==intervalMillis) return
+        if(callback!=null) stopMonitoring()
         if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_COARSE_LOCATION)!=PackageManager.PERMISSION_GRANTED) return
-        val request=LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY,60_000L)
-            .setMinUpdateIntervalMillis(15_000L)
+        val request=LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY,intervalMillis)
+            .setMinUpdateIntervalMillis(if(intervalMillis<=15_000L) 10_000L else intervalMillis)
             .setWaitForAccurateLocation(false)
             .build()
         val newCallback=object:LocationCallback() {
             override fun onLocationResult(result:LocationResult) {
                 lastLocation=result.lastLocation
+                val nextInterval=desiredInterval(lastLocation)
+                if(nextInterval!=requestIntervalMillis) startMonitoring(nextInterval)
                 WidgetProvider.refreshAll(this@LocationMonitorService)
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(lastLocation))
             }
         }
         callback=newCallback
+        requestIntervalMillis=intervalMillis
         runCatching { client.requestLocationUpdates(request,newCallback,mainLooper) }
             .onFailure {
                 callback=null
@@ -122,17 +146,45 @@ class LocationMonitorService : Service() {
     private fun stopMonitoring() {
         callback?.let { client.removeLocationUpdates(it) }
         callback=null
+        requestIntervalMillis=null
+    }
+
+    private fun desiredInterval(location:Location?):Long {
+        if(location==null) return 5*60_000L
+        val active=AlarmStore(this).list().filter {
+            it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH)
+        }
+        val widgetIds=WidgetProvider.allWidgetIds(this)
+        val widgetActive=mutableListOf<AlarmPreset>()
+        for(widgetId in widgetIds) {
+            val alarm=WidgetAlarmStore.get(this,widgetId)
+            if(alarm!=null && alarm.enabled && (alarm.type==TriggerType.PLACE || alarm.type==TriggerType.BOTH)) widgetActive.add(alarm)
+        }
+        val allActive=active+widgetActive
+        val nearest=allActive.minOfOrNull {
+            (GeoMath.metresBetween(LatLon(location.latitude,location.longitude),LatLon(it.latitude,it.longitude))-it.radiusMetres)
+                .coerceAtLeast(0.0)
+        } ?: return 5*60_000L
+        return when {
+            nearest<=5_000.0 -> 15_000L
+            nearest<=20_000.0 -> 60_000L
+            else -> 5*60_000L
+        }
     }
 
     private fun notification(location:Location?):Notification {
         val open=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val configured=AlarmStore(this).list().filter { it.enabled && (it.type==TriggerType.PLACE || it.type==TriggerType.BOTH) }
-        val activeLocations=configured
-        val activeTimed=emptyList<AlarmPreset>()
+        val widgetIds=WidgetProvider.allWidgetIds(this)
+        val widgetLocations=mutableListOf<AlarmPreset>()
+        for(widgetId in widgetIds) {
+            val alarm=WidgetAlarmStore.get(this,widgetId)
+            if(alarm!=null && alarm.enabled && !alarm.timerPaused && (alarm.type==TriggerType.PLACE || alarm.type==TriggerType.BOTH)) widgetLocations.add(alarm)
+        }
+        val activeLocations=configured+widgetLocations
         val target=notificationTargetId?.let { id -> configured.firstOrNull { it.id==id } }
+            ?: notificationTargetId?.let { id -> widgetLocations.firstOrNull { it.id==id } }
             ?: activeLocations.firstOrNull()
-            ?: activeTimed.firstOrNull()
-            ?: configured.firstOrNull()
         val nearest=if(location==null) null else activeLocations.minByOrNull {
             GeoMath.metresBetween(LatLon(location.latitude,location.longitude),LatLon(it.latitude,it.longitude))
         }
@@ -146,15 +198,9 @@ class LocationMonitorService : Service() {
                 else "${nearest.name}: ${formatDistance((metres-nearest.radiusMetres).coerceAtLeast(0.0))} to zone"
             }
         }
-        val timedStatus=activeTimed.firstOrNull()?.let { preset ->
-            runCatching {
-                val next=ClockLogic.nextTime(preset,Instant.now(),ZoneId.systemDefault())
-                "Next ${preset.name}: ${SimpleDateFormat("EEE HH:mm",Locale.getDefault()).format(Date.from(next))}"
-            }.getOrDefault("Timed alarm armed")
-        }
-        val distance=locationStatus ?: timedStatus ?: "No armed alarms"
+        val distance=locationStatus ?: "No active location alarms"
         val updated=location?.let { "GPS updated ${SimpleDateFormat("HH:mm:ss",Locale.getDefault()).format(Date(it.time))}" } ?: "GPS update pending"
-        val detail=listOfNotNull(distance,if(locationStatus!=null) timedStatus else null,if(locationStatus!=null) updated else null).joinToString("\n")
+        val detail=listOf(distance,updated).joinToString("\n")
         val toggle=PendingIntent.getService(this, target?.id?.hashCode() ?: 0,
             Intent(this,LocationMonitorService::class.java).apply {
                 action=TOGGLE
@@ -169,7 +215,7 @@ class LocationMonitorService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(open)
-            .addAction(0,if(target?.enabled==true) "DISARM" else "ARM",toggle)
+            .apply { if(target!=null) addAction(0,"DISARM",toggle) }
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()

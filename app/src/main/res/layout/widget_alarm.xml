@@ -23,4 +23,8 @@
         android:layout_height="wrap_content" android:text="TAP TO ARM"
         android:textColor="#05F7E8" android:textSize="10sp" android:textStyle="bold"
         android:gravity="center" android:maxLines="1" />
+    <ImageButton android:id="@+id/widget_disarm" android:layout_width="32dp"
+        android:layout_height="32dp" android:layout_marginTop="2dp" android:padding="5dp"
+        android:src="@drawable/ic_disarm" android:contentDescription="Disarm"
+        android:background="@android:color/transparent" android:visibility="gone" />
 </LinearLayout>

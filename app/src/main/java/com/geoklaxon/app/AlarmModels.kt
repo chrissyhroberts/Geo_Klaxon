@@ -22,6 +22,8 @@ data class AlarmPreset(
     val minute: Int = 30,
     val timerSeconds: Int = 0,
     val timerStartedAt: Long = 0L,
+    /** Authoritative deadline for the currently running timer. */
+    val timerEndAtMillis: Long = 0L,
     val timerPaused: Boolean = false,
     val timerRemainingSeconds: Int = 0,
     val latitude: Double = 52.0,
@@ -41,6 +43,11 @@ data class AlarmPreset(
     val snoozeMinutes: Int = 5,
     val cooldownMinutes: Int = 15
 ) : Serializable {
+    companion object {
+        /** Keep widget configurations readable when fields are added in future builds. */
+        @JvmField val serialVersionUID: Long = 1L
+    }
+
     fun valid(): Boolean = name.isNotBlank() && name.length <= 60 &&
         daysMask in 1..127 && hour in 0..23 && minute in 0..59 &&
         latitude.isFinite() && latitude in -85.0..85.0 &&
@@ -67,6 +74,12 @@ object ClockLogic {
         error("At least one weekday must be enabled")
     }
 
+    /** Select the configured time in the current minute when an alarm is armed now. */
+    fun nextTimeWhenArmed(preset: AlarmPreset, after: Instant, zone: ZoneId): Instant {
+        val currentMinute=after.atZone(zone).withSecond(0).withNano(0).toInstant()
+        return nextTime(preset,currentMinute.minusSeconds(1),zone)
+    }
+
     /** Combined alarms are eligible during the specified local-time window, including overnight. */
     fun isWindowOpen(preset: AlarmPreset, now: Instant, zone: ZoneId): Boolean {
         val z = now.atZone(zone)
@@ -83,6 +96,32 @@ object ClockLogic {
 }
 
 data class LatLon(val lat: Double, val lon: Double)
+object TimerMath {
+    /** Saved duration is configuration; runtime remaining time is separate. */
+    fun durationSeconds(preset:AlarmPreset):Int = preset.timerSeconds.coerceIn(0,604800)
+
+    fun endAtMillis(preset:AlarmPreset, now:Long=System.currentTimeMillis()):Long {
+        if(preset.timerPaused) return now + preset.timerRemainingSeconds*1000L
+        if(preset.timerEndAtMillis>0L) return preset.timerEndAtMillis
+        val started=if(preset.timerStartedAt>0L) preset.timerStartedAt else now
+        return started + durationSeconds(preset)*1000L
+    }
+
+    fun remainingSeconds(preset:AlarmPreset, now:Long=System.currentTimeMillis()):Int =
+        if(preset.timerPaused) preset.timerRemainingSeconds
+        else ((endAtMillis(preset,now)-now+999L)/1000L).toInt().coerceAtLeast(0)
+
+    /** Extend only the running instance; never overwrite the saved timer duration. */
+    fun extend(preset:AlarmPreset, now:Long=System.currentTimeMillis(), extraSeconds:Int=60):AlarmPreset? {
+        if (preset.type!=TriggerType.TIMER || !preset.enabled || extraSeconds<=0) return null
+        val extended=(remainingSeconds(preset,now)+extraSeconds).coerceAtMost(604800)
+        return if (preset.timerPaused) {
+            preset.copy(timerEndAtMillis=0L,timerRemainingSeconds=extended)
+        } else {
+            preset.copy(timerStartedAt=now,timerEndAtMillis=now+extended*1000L,timerRemainingSeconds=extended)
+        }
+    }
+}
 object GeoMath {
     private const val EARTH_METRES = 6371008.8
     fun circle(lat: Double, lon: Double, radiusMetres: Double, count: Int = 72): List<LatLon> {
